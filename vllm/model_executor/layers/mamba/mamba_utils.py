@@ -4,7 +4,7 @@
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import torch
 
@@ -20,17 +20,9 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-
 logger = init_logger(__name__)
 
 ConvStateLayoutType = Literal["SD", "DS"]
-
-
-def mamba_state_alignment(vllm_config: "VllmConfig") -> int:
-    # FlashInfer loads state and ring caches with 16-byte cp.async instructions.
-    return 16 if vllm_config.use_flashinfer_replayssm else 1
 
 
 @functools.lru_cache
@@ -100,7 +92,13 @@ class MambaStateDtypeCalculator:
         ``(x_cache, dt_cache, B_cache)`` = ``(activation, fp32, activation)``.
         """
         activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
-        return (*base_dtypes, activation_dtype, torch.float32, activation_dtype)
+        return (
+            *base_dtypes,
+            activation_dtype,
+            activation_dtype,
+            torch.float32,
+            torch.int32,
+        )
 
     @classmethod
     def _mamba_state_dtype(
@@ -132,10 +130,21 @@ class MambaStateDtypeCalculator:
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
         mamba_ssm_cache_dtype: MambaDType = "auto",
-    ) -> tuple[torch.dtype, torch.dtype]:
-        return cls._mamba_state_dtype(
+        use_replayssm: bool = False,
+    ) -> tuple[torch.dtype, ...]:
+        """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
+        ring trackers when enabled.
+
+        The state is rebuilt from the `d`/`k` rings, so they use the SSM state
+        dtype; `g` is float32.
+        """
+        base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
+        if not use_replayssm:
+            return base_dtypes
+        ring_dtype = base_dtypes[1]
+        return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
 
     @classmethod
     def kda_state_dtype(
@@ -240,8 +249,8 @@ class MambaStateShapeCalculator:
         B_cache extends ``n_groups`` for head shards as in ``mamba2_state_shape``.
         """
         ring_buffer_len = logical_window
-        if backend == MambaBackendEnum.FLASHINFER:
-            # FlashInfer keeps the live window and current verify window together.
+        if backend == MambaBackendEnum.FLASHINFER or num_speculative_tokens > 0:
+            # The tracker contract keeps the live and current verify windows.
             ring_buffer_len += 1 + num_speculative_tokens
         local_nheads, head_dim, state_size = base_shapes[1]
         n_groups = n_groups + cls.extra_groups_for_head_shards(n_groups, tp_world_size)
@@ -249,8 +258,9 @@ class MambaStateShapeCalculator:
         return (
             *base_shapes,
             (local_nheads, ring_buffer_len, head_dim),
-            (local_nheads, ring_buffer_len),
             (local_ngroups, ring_buffer_len, state_size),
+            (local_nheads, ring_buffer_len),
+            (2,),
         )
 
     @classmethod
@@ -286,19 +296,32 @@ class MambaStateShapeCalculator:
         head_v_dim: int,
         conv_kernel_size: int,
         num_spec: int = 0,
+        replayssm_buffer_len: int | None = None,
     ):
+        """Append the ReplaySSM `(d, k, g)` rings of length
+        `replayssm_buffer_len` and the per-slot ring trackers
+        `(ring_start, num_committed)` when it is set."""
         conv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size),
             conv_kernel_size - 1 + num_spec,
         )
 
-        temporal_state_shape = (
-            divide(num_v_heads, tp_world_size),
-            head_v_dim,
-            head_k_dim,
+        local_v_heads = divide(num_v_heads, tp_world_size)
+        temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
+        if replayssm_buffer_len is None:
+            return conv_state_shape, temporal_state_shape
+        if num_spec > 0:
+            # The tracker contract keeps the live and current verify windows.
+            replayssm_buffer_len += 1 + num_spec
+        return (
+            conv_state_shape,
+            temporal_state_shape,
+            (local_v_heads, replayssm_buffer_len, head_v_dim),
+            (divide(num_k_heads, tp_world_size), replayssm_buffer_len, head_k_dim),
+            (local_v_heads, replayssm_buffer_len),
+            (2,),
         )
-        return conv_state_shape, temporal_state_shape
 
     @classmethod
     def kda_state_shape(

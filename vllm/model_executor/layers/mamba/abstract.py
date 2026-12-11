@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from math import lcm, prod
+from typing import NamedTuple, Self
 
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+
+
+class ReplaySSMPlan(NamedTuple):
+    src_slots: torch.Tensor
+    dst_slots: torch.Tensor
+    ring_start: torch.Tensor
+    replay_prefix_len: torch.Tensor
+    active_request_indices: torch.Tensor
 
 
 class MambaBase(AttentionLayerBase):
@@ -27,9 +35,8 @@ class MambaBase(AttentionLayerBase):
     supports_dcp: bool = False
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
-    state_alignment: int = 1
-    _replayssm_ring_start: torch.Tensor
-    _replayssm_prev_num_accepted: torch.Tensor
+    use_replayssm_trackers: bool = False
+    replayssm_buffer_len: int | None = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Unpack a raw ``[B, 1, 1, C]`` int8 page view into per-state views.
@@ -44,8 +51,40 @@ class MambaBase(AttentionLayerBase):
             nbytes = prod(shape) * get_dtype_size(dtype)
             state = pages[:, offset : offset + nbytes].view(dtype)
             states.append(state.view(-1, *shape))
-            offset += round_up(nbytes, self.state_alignment)
+            offset += nbytes
         self.kv_cache = tuple(states)
+
+    # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
+    # the last page state, after the conv and SSM states and the three rings. These
+    # are page-strided views, and every layer's page holds its own copy.
+    @property
+    def _replayssm_ring_start(self) -> torch.Tensor:
+        return self.kv_cache[-1][:, 0]
+
+    @property
+    def _replayssm_prev_num_accepted(self) -> torch.Tensor:
+        return self.kv_cache[-1][:, 1]
+
+    # Layers that support ReplaySSM trackers implement the two hooks below;
+    # the runner's tracker code stays independent of the layer type.
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        """Check `layers` (this layer first, all with its state geometry) and
+        return the launch that publishes their canonical prefix states as
+        `plan` says. The launch takes the number of requests."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        """CPU bool mask of the rows whose forward with this layer's
+        `attn_metadata` rewrote the canonical state instead of replaying."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:
@@ -82,10 +121,9 @@ class MambaBase(AttentionLayerBase):
         return MambaSpec(
             shapes=tuple(self.get_state_shape()),
             dtypes=self.get_state_dtype(),
-            state_alignment=self.state_alignment,
-            block_stride_alignment=self.state_alignment,
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
+            block_stride_alignment=16 if self.use_flashinfer_replayssm else None,
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
             mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,

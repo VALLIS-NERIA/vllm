@@ -8,12 +8,14 @@ the Triton, FlashInfer, or CPU backend based on the configured
 the backend defaults to 'cpu'.
 """
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cache
 
 import torch
 
+from vllm.config.cache import CacheConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -25,7 +27,12 @@ logger = init_logger(__name__)
 
 
 @triton.jit(
-    do_not_specialize=["n_rows", "num_states", "state_batch_indices_stride"],
+    do_not_specialize=[
+        "n_rows",
+        "num_states",
+        "state_batch_indices_stride",
+        "ring_pos_stride",
+    ],
     do_not_specialize_on_alignment=["state_batch_indices", "seq_lens"],
 )
 def _plan_replayssm_decode_kernel(
@@ -35,6 +42,7 @@ def _plan_replayssm_decode_kernel(
     write_pos,
     is_flush,
     state_batch_indices_stride,
+    ring_pos_stride,
     n_rows,
     num_states,
     buffer_len: tl.constexpr,
@@ -50,7 +58,9 @@ def _plan_replayssm_decode_kernel(
         other=pad_slot_id,
     )
     valid = mask & (slots != pad_slot_id) & (slots >= 0) & (slots < num_states)
-    pos = tl.load(ring_pos + slots, mask=valid, other=0)
+    # In-page trackers have page-sized strides: index in 64 bits.
+    ring_pos_rows = ring_pos + slots.to(tl.int64) * ring_pos_stride
+    pos = tl.load(ring_pos_rows, mask=valid, other=0)
     pos = tl.minimum(pos, buffer_len - 1)
     flush = pos == buffer_len - 1
     if align_block_size > 0:
@@ -64,7 +74,7 @@ def _plan_replayssm_decode_kernel(
     flush = valid & flush
     tl.store(write_pos + rows, pos, mask=mask)
     tl.store(is_flush + rows, flush.to(tl.int8), mask=mask)
-    tl.store(ring_pos + slots, tl.where(flush, 0, pos + 1), mask=valid)
+    tl.store(ring_pos_rows, tl.where(flush, 0, pos + 1), mask=valid)
 
 
 def plan_replayssm_decode(
@@ -105,6 +115,7 @@ def plan_replayssm_decode(
         write_pos,
         is_flush,
         state_batch_indices.stride(0),
+        ring_pos.stride(0),
         n_rows,
         ring_pos.numel(),
         buffer_len,
@@ -112,6 +123,20 @@ def plan_replayssm_decode(
         pad_slot_id,
         BLOCK=block,
     )
+
+
+def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -> int:
+    """`plan_replayssm_decode` alignment for a Mamba group with prefix caching.
+
+    A prefix-cache hit may resume a request at any prefix match unit inside a
+    Mamba block, as a one-token decode in a copied block whose ring counter
+    belongs to another request. Restarting the ring on every unit makes that
+    step start from the exact cached state; with a unit that is a multiple of
+    the ring length this adds no flushes.
+    """
+    if cache_config.prefix_match_unit is None:
+        return block_size
+    return math.gcd(block_size, cache_config.prefix_match_unit)
 
 
 class MambaSSUBackend(ABC):
