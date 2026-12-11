@@ -74,6 +74,12 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
             maybe_use_skinny_gemm(layer)
+        elif (
+            os.environ.get("VLLM_CPU_EMBED_TOKENS", "0") == "1"
+            and not isinstance(layer, ParallelLMHead)
+            and layer.weight.is_cuda
+        ):
+            layer.weight.data = layer.weight.data.to("cpu")
 
     def apply(
         self,
@@ -88,6 +94,9 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if layer.weight.device.type == "cpu" and input_.is_cuda:
+            out = F.embedding(input_.to("cpu"), layer.weight)
+            return out.to(input_.device, non_blocking=True)
         return F.embedding(input_, layer.weight)
 
     def tie_weights(
